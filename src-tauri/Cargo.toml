@@ -1,6 +1,6 @@
 [package]
 name = "kepnotions"
-version = "0.1.0"
+version = "0.2.0"
 description = "KepNotions — local-first notes"
 authors = ["KepNotions"]
 edition = "2021"
