@@ -165,7 +165,7 @@ jobs:
           BRANCH="${{ needs.gate.outputs.ref_name }}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add package.json src-tauri/Cargo.toml src-tauri/tauri.conf.json
+          git add package.json src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json
           git commit -m "chore(release): v${VERSION}"
           git tag -a "${TAG}" -m "KepNotion ${TAG}"
           git push origin "HEAD:${BRANCH}"
@@ -235,24 +235,48 @@ jobs:
           workspaces: src-tauri -> target
           key: windows-release-build
 
-      - name: Build installers and publish release
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build NSIS (.exe) and MSI installers
+        run: npx tauri build --bundles nsis,msi
+
+      - name: Assert installers were produced
+        shell: pwsh
+        run: |
+          $nsisDir = "src-tauri/target/release/bundle/nsis"
+          $msiDir = "src-tauri/target/release/bundle/msi"
+          $nsis = @(Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" -ErrorAction SilentlyContinue)
+          $msi = @(Get-ChildItem -Path $msiDir -Filter "*.msi" -ErrorAction SilentlyContinue)
+          if ($nsis.Count -lt 1) {
+            Write-Host "Conteúdo de bundle:"; Get-ChildItem -Recurse "src-tauri/target/release/bundle" -ErrorAction SilentlyContinue | Select-Object FullName
+            throw "NSIS installer (*-setup.exe) não foi gerado"
+          }
+          if ($msi.Count -lt 1) {
+            throw "MSI installer (*.msi) não foi gerado"
+          }
+          Write-Host "NSIS: $($nsis.FullName -join ', ')"
+          Write-Host "MSI: $($msi.FullName -join ', ')"
+          "INSTALLER_NSIS=$($nsis[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "INSTALLER_MSI=$($msi[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Publish installers to GitHub Release
+        uses: softprops/action-gh-release@v2
         with:
-          projectPath: .
-          tagName: ${{ needs.prepare.outputs.tag }}
-          releaseName: "KepNotion ${{ needs.prepare.outputs.tag }}"
-          releaseBody: |
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: KepNotion ${{ needs.prepare.outputs.tag }}
+          body: |
             ## KepNotion ${{ needs.prepare.outputs.tag }}
 
             Bump: **${{ needs.prepare.outputs.bump }}** → `${{ needs.prepare.outputs.version }}`
 
             ### Windows x64
-            - **NSIS** (`.exe`) — instalador recomendado
+            - **NSIS** (`*-setup.exe`) — instalador recomendado
             - **MSI** — Windows Installer
 
             Baixe os arquivos na seção **Assets** abaixo.
-          releaseDraft: false
+          draft: false
           prerelease: false
-          args: --bundles nsis,msi
+          fail_on_unmatched_files: true
+          files: |
+            src-tauri/target/release/bundle/nsis/*-setup.exe
+            src-tauri/target/release/bundle/msi/*.msi
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -9,7 +9,7 @@
  *   node scripts/bump-version.mjs detect
  *   node scripts/bump-version.mjs print
  */
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -17,6 +17,7 @@ import { dirname, join } from "node:path";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const pkgPath = join(root, "package.json");
 const cargoPath = join(root, "src-tauri", "Cargo.toml");
+const cargoLockPath = join(root, "src-tauri", "Cargo.lock");
 const tauriPath = join(root, "src-tauri", "tauri.conf.json");
 
 const BUMP = {
@@ -62,6 +63,16 @@ function writeVersions(next) {
   let cargo = readFileSync(cargoPath, "utf8");
   cargo = cargo.replace(/^version\s*=\s*"[^"]+"/m, `version = "${next}"`);
   writeFileSync(cargoPath, cargo);
+
+  // Keep Cargo.lock in sync so `cargo check --locked` / CI do not fail after bump.
+  if (existsSync(cargoLockPath)) {
+    let lock = readFileSync(cargoLockPath, "utf8");
+    lock = lock.replace(
+      /(\[\[package\]\]\r?\nname = "kepnotions"\r?\nversion = ")[^"]+(")/,
+      `$1${next}$2`,
+    );
+    writeFileSync(cargoLockPath, lock);
+  }
 
   const tauri = JSON.parse(readFileSync(tauriPath, "utf8"));
   tauri.version = next;
