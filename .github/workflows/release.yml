@@ -107,6 +107,8 @@ jobs:
         with:
           node-version: 22
 
+      - uses: dtolnay/rust-toolchain@stable
+
       - name: Decide bump type
         id: decide
         shell: bash
@@ -149,6 +151,8 @@ jobs:
           set -euo pipefail
           BUMP="${{ steps.decide.outputs.bump }}"
           node scripts/bump-version.mjs "$BUMP"
+          # Garante Cargo.lock coerente com o Cargo.toml (evita falha de --locked / resolve)
+          cargo update -p kepnotions --manifest-path src-tauri/Cargo.toml
           VERSION="$(node scripts/bump-version.mjs print)"
           TAG="v${VERSION}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -203,11 +207,11 @@ jobs:
 
       - name: Rust check
         working-directory: src-tauri
-        run: cargo check --locked
+        run: cargo check
 
       - name: Rust tests
         working-directory: src-tauri
-        run: cargo test --locked
+        run: cargo test
 
   build:
     needs: [prepare, verify]

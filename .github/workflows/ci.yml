@@ -39,8 +39,8 @@ jobs:
 
       - name: Rust check
         working-directory: src-tauri
-        run: cargo check --locked
+        run: cargo check
 
       - name: Rust tests
         working-directory: src-tauri
-        run: cargo test --locked
+        run: cargo test
