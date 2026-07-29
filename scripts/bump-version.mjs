@@ -68,6 +68,10 @@ function writeVersions(next) {
   writeFileSync(tauriPath, `${JSON.stringify(tauri, null, 2)}\n`);
 }
 
+/**
+ * Highest bump wins among commits since last tag (or last 30 commits).
+ * release > hotfix > fix
+ */
 function detectBumpFromGit() {
   let range = "HEAD";
   try {
