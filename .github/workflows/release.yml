@@ -1,0 +1,258 @@
+name: Release
+
+# Sequência: espera o CI passar → bump de versão → build NSIS/MSI → GitHub Release.
+#
+# Disparo:
+#   1) Manual — Actions → Release → Run workflow (fix | hotfix | release)
+#   2) Automático — após CI bem-sucedido em main/master (workflow_run)
+#
+# Commits em push que disparam bump automático:
+#   fix: … → patch | feat:/hotfix: … → minor | release: … → major
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Tipo de bump"
+        required: true
+        type: choice
+        options:
+          - fix
+          - hotfix
+          - release
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main, master]
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: release-${{ github.event.workflow_run.head_branch || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.decide.outputs.should_release }}
+      bump: ${{ steps.decide.outputs.bump }}
+      sha: ${{ steps.decide.outputs.sha }}
+      ref_name: ${{ steps.decide.outputs.ref_name }}
+    steps:
+      - name: Decide whether to release
+        id: decide
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "bump=${{ inputs.bump }}" >> "$GITHUB_OUTPUT"
+            echo "sha=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+            echo "ref_name=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            echo "Manual release: ${{ inputs.bump }}"
+            exit 0
+          fi
+
+          # workflow_run: só em CI verde em push (não PR)
+          CONCLUSION="${{ github.event.workflow_run.conclusion }}"
+          EVENT="${{ github.event.workflow_run.event }}"
+          SHA="${{ github.event.workflow_run.head_sha }}"
+          BRANCH="${{ github.event.workflow_run.head_branch }}"
+
+          if [ "$CONCLUSION" != "success" ]; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "bump=none" >> "$GITHUB_OUTPUT"
+            echo "sha=" >> "$GITHUB_OUTPUT"
+            echo "ref_name=" >> "$GITHUB_OUTPUT"
+            echo "Skip: CI conclusion=$CONCLUSION"
+            exit 0
+          fi
+
+          if [ "$EVENT" != "push" ]; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "bump=none" >> "$GITHUB_OUTPUT"
+            echo "sha=" >> "$GITHUB_OUTPUT"
+            echo "ref_name=" >> "$GITHUB_OUTPUT"
+            echo "Skip: CI event=$EVENT (só release em push)"
+            exit 0
+          fi
+
+          echo "should_release=pending" >> "$GITHUB_OUTPUT"
+          echo "bump=pending" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "ref_name=$BRANCH" >> "$GITHUB_OUTPUT"
+          echo "CI OK — seguir para detectar bump (sha=$SHA branch=$BRANCH)"
+
+  prepare:
+    needs: gate
+    if: needs.gate.outputs.should_release == 'true' || needs.gate.outputs.should_release == 'pending'
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.decide.outputs.should_release }}
+      bump: ${{ steps.decide.outputs.bump }}
+      version: ${{ steps.bump.outputs.version }}
+      tag: ${{ steps.bump.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.gate.outputs.sha }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Decide bump type
+        id: decide
+        shell: bash
+        run: |
+          set -euo pipefail
+          MSG="$(git log -1 --pretty=%s)"
+
+          # Evita loop: commit de release não dispara outro release
+          if [[ "$MSG" == chore\(release\):* ]] || [[ "$MSG" == *"chore(release):"* ]]; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "bump=none" >> "$GITHUB_OUTPUT"
+            echo "Skip: commit de release ($MSG)"
+            exit 0
+          fi
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            BUMP="${{ needs.gate.outputs.bump }}"
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "bump=$BUMP" >> "$GITHUB_OUTPUT"
+            echo "Manual bump: $BUMP"
+            exit 0
+          fi
+
+          BUMP="$(node scripts/bump-version.mjs detect)"
+          if [ "$BUMP" = "none" ] || [ -z "$BUMP" ]; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "bump=none" >> "$GITHUB_OUTPUT"
+            echo "Nenhum fix/hotfix/release desde a última tag — skip"
+            exit 0
+          fi
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "bump=$BUMP" >> "$GITHUB_OUTPUT"
+          echo "Detected bump: $BUMP"
+
+      - name: Bump version files
+        id: bump
+        if: steps.decide.outputs.should_release == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUMP="${{ steps.decide.outputs.bump }}"
+          node scripts/bump-version.mjs "$BUMP"
+          VERSION="$(node scripts/bump-version.mjs print)"
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "New version: ${VERSION} (${TAG})"
+
+      - name: Commit version and create tag
+        if: steps.decide.outputs.should_release == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.bump.outputs.version }}"
+          TAG="${{ steps.bump.outputs.tag }}"
+          BRANCH="${{ needs.gate.outputs.ref_name }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package.json src-tauri/Cargo.toml src-tauri/tauri.conf.json
+          git commit -m "chore(release): v${VERSION}"
+          git tag -a "${TAG}" -m "KepNotion ${TAG}"
+          git push origin "HEAD:${BRANCH}"
+          git push origin "${TAG}"
+
+  # Valida de novo no commit/tag de release antes do instalador
+  verify:
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install frontend deps
+        run: npm ci
+
+      - name: Typecheck + frontend build
+        run: npm run build
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: windows-release-verify
+
+      - name: Rust check
+        working-directory: src-tauri
+        run: cargo check --locked
+
+      - name: Rust tests
+        working-directory: src-tauri
+        run: cargo test --locked
+
+  build:
+    needs: [prepare, verify]
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install frontend deps
+        run: npm ci
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: windows-release-build
+
+      - name: Build installers and publish release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: .
+          tagName: ${{ needs.prepare.outputs.tag }}
+          releaseName: "KepNotion ${{ needs.prepare.outputs.tag }}"
+          releaseBody: |
+            ## KepNotion ${{ needs.prepare.outputs.tag }}
+
+            Bump: **${{ needs.prepare.outputs.bump }}** → `${{ needs.prepare.outputs.version }}`
+
+            ### Windows x64
+            - **NSIS** (`.exe`) — instalador recomendado
+            - **MSI** — Windows Installer
+
+            Baixe os arquivos na seção **Assets** abaixo.
+          releaseDraft: false
+          prerelease: false
+          args: --bundles nsis,msi
